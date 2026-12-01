@@ -2,7 +2,7 @@
 # Docs: https://render.com/docs/blueprint-spec
 services:
   - type: web
-    name: kingdom-846
+    name: kingdom846
     env: node
     plan: free
     buildCommand: npm ci --include=dev && npm run build

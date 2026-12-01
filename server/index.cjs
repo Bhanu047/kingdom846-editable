@@ -4,6 +4,7 @@ const Database = require('better-sqlite3')
 const crypto = require('crypto')
 const path = require('path')
 const XLSX = require('xlsx')
+const { openDatabase } = require('./database.cjs')
 
 const app = express()
 
@@ -26,9 +27,7 @@ app.use(compression({
 app.use(express.json({ limit: '1mb' }))
 
 // --- Database (path configurable for cloud persistent volumes) ---
-const DB_PATH = process.env.DB_PATH || path.join(process.cwd(), 'data.db')
-const db = new Database(DB_PATH)
-db.pragma('journal_mode = WAL')
+const { db, databasePath: DB_PATH, backupDatabase } = openDatabase()
 db.exec(`
   CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -656,14 +655,16 @@ const RETENTION_DAYS = 90
 function rollupAndPrune() {
   const cutoff = utcDay(Date.now() - RETENTION_DAYS * 86400000)
   const today = utcDay()
-  db.exec('BEGIN')
   try {
-    db.prepare(`INSERT OR REPLACE INTO analytics_daily (day, kind, name, hits, visitors)
-      SELECT day, kind, name, COUNT(*), COUNT(DISTINCT visitor)
-      FROM analytics_events WHERE day < ? GROUP BY day, kind, name`).run(today)
-    db.prepare('DELETE FROM analytics_events WHERE day < ?').run(cutoff)
-    db.exec('COMMIT')
-  } catch (e) { db.exec('ROLLBACK') }
+    db.transaction(() => {
+      db.prepare(`INSERT OR REPLACE INTO analytics_daily (day, kind, name, hits, visitors)
+        SELECT day, kind, name, COUNT(*), COUNT(DISTINCT visitor)
+        FROM analytics_events WHERE day < ? GROUP BY day, kind, name`).run(today)
+      db.prepare('DELETE FROM analytics_events WHERE day < ?').run(cutoff)
+    }).immediate()
+  } catch (error) {
+    console.error('[analytics] rollup failed:', error.message)
+  }
 }
 rollupAndPrune()
 setInterval(rollupAndPrune, 6 * 60 * 60 * 1000).unref?.()
@@ -854,7 +855,7 @@ app.post('/api/transfers', (req, res) => {
 
   let result
   try {
-    result = book()
+    result = book.immediate()
   } catch (e) {
     if (String(e && e.message).includes('UNIQUE')) {
       return res.status(409).json({ error: 'That time was taken a moment ago. Please pick another slot or choose "Any available time".', taken: true })
@@ -1492,7 +1493,7 @@ async function runBackup({ manual = false } = {}) {
     // Written under a temporary name and moved into place only once it is
     // verified, so a backup interrupted half-way never appears in the list as
     // though it were usable.
-    await db.backup(temp)
+    await backupDatabase(temp)
     const check = verifyBackup(temp)
     if (!check.ok) {
       try { backupFs.unlinkSync(temp) } catch {}
@@ -2697,7 +2698,7 @@ app.post('/api/leader/roster', auth, leaderOnly, (req, res) => {
       pos++
     }
   })
-  tx(clean)
+  tx.immediate(clean)
   res.json({ ok: true, count: clean.length })
 })
 
@@ -2851,7 +2852,7 @@ app.put('/api/war-room/roster', auth, warRoomOnly, (req, res) => {
       .run(JSON.stringify(doc), next, by)
     return next
   })
-  const saved = commit()
+  const saved = commit.immediate()
   if (saved === null) {
     // Stale: hand back what is actually stored so the room can show it rather
     // than leaving the caller guessing what they would have destroyed.
